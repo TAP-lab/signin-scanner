@@ -346,8 +346,9 @@ def connect_to_salesforce(
 ) -> Optional["Salesforce"]:
     """Connect to Salesforce using JWT Bearer Flow (OAuth 2.0) or legacy password auth.
 
-    Prefers JWT if consumer_key and private_key_path are provided (recommended - REST API only).
-    Falls back to username/password (uses SOAP Partner API for login - deprecated).
+    Prefers JWT if SF_CONSUMER_KEY and SF_PRIVATE_KEY_PATH are set (recommended -
+    REST API only, since Salesforce is retiring the SOAP Partner API used by the
+    password flow below).
 
     Returns a `simple_salesforce.Salesforce` instance or `None` on failure.
     """
@@ -362,6 +363,25 @@ def connect_to_salesforce(
         return sf
 
     username = username or os.getenv("SF_USERNAME")
+    consumer_key = consumer_key or os.getenv("SF_CONSUMER_KEY")
+    private_key_path = private_key_path or os.getenv("SF_PRIVATE_KEY_PATH")
+    domain = domain or os.getenv("SF_DOMAIN") or "login"
+
+    if username and consumer_key and private_key_path:
+        try:
+            sf = _SF(
+                username=username,
+                consumer_key=consumer_key,
+                privatekey_file=private_key_path,
+                domain=domain,
+            )
+            LOG.info("Connected to Salesforce using JWT Bearer Flow (REST API)")
+            return sf
+        except Exception as exc:  # pragma: no cover - runtime
+            LOG.exception("Failed to connect to Salesforce via JWT: %s", exc)
+            sf = None
+            return None
+
     password = password or os.getenv("SF_PASSWORD")
     security_token = security_token or os.getenv("SF_SECURITY_TOKEN")
 
@@ -376,6 +396,12 @@ def connect_to_salesforce(
         LOG.exception("Failed to connect to Salesforce: %s", exc)
         sf = None
         return None
+
+    LOG.error(
+        "No usable Salesforce credentials found (need SF_USERNAME+SF_CONSUMER_KEY+"
+        "SF_PRIVATE_KEY_PATH for JWT, or SF_USERNAME+SF_PASSWORD for legacy auth)"
+    )
+    return None
 
 
 def _get_sobject(sobject_name: str):
