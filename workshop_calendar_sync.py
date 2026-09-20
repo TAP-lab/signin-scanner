@@ -35,9 +35,15 @@ def _is_session_expired_error(exc: Exception) -> bool:
 
     Mirrors signin._is_session_expired_error - a JWT access token can expire
     mid-sync (see that module's comment for why), and the cached sf client
-    has no way to know until a call fails.
+    has no way to know until a call fails. simple_salesforce raises a
+    dedicated SalesforceExpiredSession for this, so check the exception
+    type rather than matching its message text.
     """
-    return "INVALID_SESSION_ID" in str(exc) or "Session expired or invalid" in str(exc)
+    try:
+        from simple_salesforce.exceptions import SalesforceExpiredSession
+    except Exception:
+        return False
+    return isinstance(exc, SalesforceExpiredSession)
 
 
 def _normalize_title(title: str) -> str:

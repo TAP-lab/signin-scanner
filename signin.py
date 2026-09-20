@@ -429,8 +429,16 @@ def _is_session_expired_error(exc: Exception) -> bool:
     sessions the legacy password flow tended to produce. The cached `sf`
     client has no way to know the token died until a call fails, so every
     query/DML call site needs to detect this and force a reconnect.
+
+    simple_salesforce raises a dedicated SalesforceExpiredSession for this
+    (message is just "Expired session for {url}...", no fixed substring
+    worth matching on), so check the exception type rather than its text.
     """
-    return "INVALID_SESSION_ID" in str(exc) or "Session expired or invalid" in str(exc)
+    try:
+        from simple_salesforce.exceptions import SalesforceExpiredSession
+    except Exception:
+        return False
+    return isinstance(exc, SalesforceExpiredSession)
 
 
 def _sf_query(query: str) -> Dict[str, Any]:
