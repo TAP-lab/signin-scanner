@@ -324,6 +324,18 @@ def _get_connected_sf() -> Optional["Salesforce"]:
     return sf if connected else None
 
 
+def _force_reconnect_salesforce() -> Optional["Salesforce"]:
+    """Discard any cached session and reconnect from scratch.
+
+    Passed to WorkshopCalendarSync so it can recover from an expired JWT
+    access token mid-sync, the same way _sf_query/_sf_sobject_op do for the
+    sign-in flow - see _is_session_expired_error.
+    """
+    global sf
+    sf = None
+    return connect_to_salesforce()
+
+
 def _format_time(value: Union[None, str, datetime.datetime]) -> str:
     """Normalize time inputs to an ISO-format string.
 
@@ -1110,6 +1122,7 @@ if __name__ == "__main__":
         _calendar_sync = WorkshopCalendarSync(
             ics_url=WORKSHOP_ICS_URL,
             get_sf=_get_connected_sf,
+            reconnect_sf=_force_reconnect_salesforce,
             sobject_name=WORKSHOP_SOBJECT,
             name_field=WORKSHOP_NAME_FIELD,
             start_field=WORKSHOP_START_FIELD,

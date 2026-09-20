@@ -26,6 +26,20 @@ ICS_FETCH_TIMEOUT_SECONDS = 15.0
 RETRY_INTERVAL_SECONDS = 3600.0  # retry sooner than the next daily run on failure
 
 
+class _SessionExpiredError(Exception):
+    """Raised internally to trigger a single reconnect-and-retry in sync_once."""
+
+
+def _is_session_expired_error(exc: Exception) -> bool:
+    """Detect Salesforce's "session expired" error, distinct from other failures.
+
+    Mirrors signin._is_session_expired_error - a JWT access token can expire
+    mid-sync (see that module's comment for why), and the cached sf client
+    has no way to know until a call fails.
+    """
+    return "INVALID_SESSION_ID" in str(exc) or "Session expired or invalid" in str(exc)
+
+
 def _normalize_title(title: str) -> str:
     """Normalize an event/workshop title for case/whitespace-tolerant comparison."""
     return " ".join(title.strip().lower().split())
@@ -69,9 +83,11 @@ class WorkshopCalendarSync:
         fetch_timeout: float = ICS_FETCH_TIMEOUT_SECONDS,
         retry_interval: float = RETRY_INTERVAL_SECONDS,
         tz: Optional[datetime.tzinfo] = None,
+        reconnect_sf: Optional[Callable[[], Optional[Any]]] = None,
     ):
         self.ics_url = ics_url
         self.get_sf = get_sf
+        self.reconnect_sf = reconnect_sf
         self.sobject_name = sobject_name
         self.name_field = name_field
         self.start_field = start_field
@@ -188,6 +204,37 @@ class WorkshopCalendarSync:
             LOG.warning("Cannot sync calendar: Salesforce not connected")
             return {"error": "salesforce_not_connected"}
 
+        try:
+            return self._sync_events_with_sf(sf, ics_events, now_local, today)
+        except _SessionExpiredError as exc:
+            if self.reconnect_sf is None:
+                LOG.exception("Salesforce session expired during calendar sync: %s", exc)
+                return {"error": str(exc)}
+
+            LOG.warning("Salesforce session expired during calendar sync; reconnecting")
+            sf = self.reconnect_sf()
+            if sf is None:
+                return {"error": "salesforce_not_connected"}
+            try:
+                return self._sync_events_with_sf(sf, ics_events, now_local, today)
+            except _SessionExpiredError as retry_exc:
+                LOG.exception(
+                    "Calendar sync failed again after reconnecting: %s", retry_exc
+                )
+                return {"error": str(retry_exc)}
+
+    def _sync_events_with_sf(
+        self,
+        sf: Any,
+        ics_events: List[Dict[str, Any]],
+        now_local: datetime.datetime,
+        today: datetime.date,
+    ) -> Dict[str, Any]:
+        """Do the actual sync work against a given sf client.
+
+        Raises _SessionExpiredError so sync_once can reconnect and retry the
+        whole pass once - see _is_session_expired_error.
+        """
         existing_titles = self._get_existing_workshop_titles_for_today(sf, now_local)
 
         created = 0
@@ -313,6 +360,8 @@ class WorkshopCalendarSync:
         try:
             res = sf.query(query)
         except Exception as exc:
+            if _is_session_expired_error(exc):
+                raise _SessionExpiredError(str(exc)) from exc
             LOG.exception("Failed to query existing workshops: %s", exc)
             return set()
 
@@ -341,6 +390,8 @@ class WorkshopCalendarSync:
         try:
             sobject.create(payload)
         except Exception as exc:
+            if _is_session_expired_error(exc):
+                raise _SessionExpiredError(str(exc)) from exc
             LOG.exception("Failed to create workshop %r from ICS: %s", event["name"], exc)
             return False
 
