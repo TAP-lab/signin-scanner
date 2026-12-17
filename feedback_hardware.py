@@ -379,7 +379,7 @@ def provide_feedback(
         _play_beep_pattern([(1200, 0.1), (1500, 0.2)])  # Rising beep
         _display_text(["Welcome!", "You have been", "signed in"])
         LOG.info("Feedback: Signed In")
-        _schedule_led_clear(6.0)  # Auto-clear LED after 6 seconds
+        _schedule_led_clear(3.0)  # Auto-clear LED after 3 seconds
 
     elif state == FeedbackState.SIGNED_OUT:
         # Blue LED, double beep, display "Signed Out"
@@ -387,7 +387,7 @@ def provide_feedback(
         _play_beep_pattern([(1500, 0.1), (1200, 0.2)])  # Falling beep
         _display_text(["Goodbye!", "You have been", "signed out"])
         LOG.info("Feedback: Signed Out")
-        _schedule_led_clear(6.0)  # Auto-clear LED after 6 seconds
+        _schedule_led_clear(3.0)  # Auto-clear LED after 3 seconds
 
     elif state == FeedbackState.CARD_NOT_EXIST:
         # Red LED, error beeps, display error
@@ -403,7 +403,7 @@ def provide_feedback(
         LOG.warning(
             "Feedback: Card Not Exist - %s", message if message else "no serial"
         )
-        _schedule_led_and_oled_clear(8.0)  # Auto-clear LED and OLED after 8 seconds
+        _schedule_led_and_oled_clear(3.0)  # Auto-clear LED and OLED after 3 seconds
 
     elif state == FeedbackState.SCAN_ERROR:
         # Red LED, error tone, display error
@@ -411,7 +411,7 @@ def provide_feedback(
         _play_beep_pattern([(600, 0.3)])  # Low error tone
         _display_text(["✗ Scan Error", message or "Try again"])
         LOG.error("Feedback: Scan Error - %s", message)
-        _schedule_led_and_oled_clear(8.0)  # Auto-clear LED and OLED after 8 seconds
+        _schedule_led_and_oled_clear(3.0)  # Auto-clear LED and OLED after 3 seconds
 
     elif state == FeedbackState.SYSTEM_UNAVAILABLE:
         # Red LED, warning beeps, display system error
@@ -419,7 +419,7 @@ def provide_feedback(
         _play_beep_pattern([(900, 0.2), (900, 0.2)])  # Double warning beep
         _display_text(["✗ System", "  Unavailable"])
         LOG.error("Feedback: System Unavailable - %s", message)
-        _schedule_led_and_oled_clear(8.0)  # Auto-clear LED and OLED after 8 seconds
+        _schedule_led_and_oled_clear(3.0)  # Auto-clear LED and OLED after 3 seconds
 
     elif state == FeedbackState.NETWORK_ERROR:
         # Red LED (solid), no beep, display network error
@@ -473,7 +473,7 @@ def provide_feedback(
         _play_beep_pattern([(800, 0.15), (1000, 0.15)])
         _display_text(["✓ All signed out"])
         LOG.info("Feedback: Sign Out All Success")
-        _schedule_led_and_oled_clear(8.0)
+        _schedule_led_and_oled_clear(3.0)
 
     elif state == FeedbackState.NOT_AUTHORIZED:
         # Red LED, error tone, display not authorized
@@ -481,7 +481,7 @@ def provide_feedback(
         _play_beep_pattern([(600, 0.3)])
         _display_text(["✗ Not authorized", "Facilitator card", "required"])
         LOG.error("Feedback: Not Authorized - %s", message)
-        _schedule_led_and_oled_clear(8.0)
+        _schedule_led_and_oled_clear(3.0)
 
     elif state == FeedbackState.PROCESSING_SCAN:
         # Yellow LED (processing), brief beep, display processing
