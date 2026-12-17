@@ -324,6 +324,18 @@ def _get_connected_sf() -> Optional["Salesforce"]:
     return sf if connected else None
 
 
+def _force_reconnect_salesforce() -> Optional["Salesforce"]:
+    """Discard any cached session and reconnect from scratch.
+
+    Passed to WorkshopCalendarSync so it can recover from an expired JWT
+    access token mid-sync, the same way _sf_query/_sf_sobject_op do for the
+    sign-in flow - see _is_session_expired_error.
+    """
+    global sf
+    sf = None
+    return connect_to_salesforce()
+
+
 def _format_time(value: Union[None, str, datetime.datetime]) -> str:
     """Normalize time inputs to an ISO-format string.
 
@@ -346,8 +358,9 @@ def connect_to_salesforce(
 ) -> Optional["Salesforce"]:
     """Connect to Salesforce using JWT Bearer Flow (OAuth 2.0) or legacy password auth.
 
-    Prefers JWT if consumer_key and private_key_path are provided (recommended - REST API only).
-    Falls back to username/password (uses SOAP Partner API for login - deprecated).
+    Prefers JWT if SF_CONSUMER_KEY and SF_PRIVATE_KEY_PATH are set (recommended -
+    REST API only, since Salesforce is retiring the SOAP Partner API used by the
+    password flow below).
 
     Returns a `simple_salesforce.Salesforce` instance or `None` on failure.
     """
@@ -362,6 +375,25 @@ def connect_to_salesforce(
         return sf
 
     username = username or os.getenv("SF_USERNAME")
+    consumer_key = consumer_key or os.getenv("SF_CONSUMER_KEY")
+    private_key_path = private_key_path or os.getenv("SF_PRIVATE_KEY_PATH")
+    domain = domain or os.getenv("SF_DOMAIN") or "login"
+
+    if username and consumer_key and private_key_path:
+        try:
+            sf = _SF(
+                username=username,
+                consumer_key=consumer_key,
+                privatekey_file=private_key_path,
+                domain=domain,
+            )
+            LOG.info("Connected to Salesforce using JWT Bearer Flow (REST API)")
+            return sf
+        except Exception as exc:  # pragma: no cover - runtime
+            LOG.exception("Failed to connect to Salesforce via JWT: %s", exc)
+            sf = None
+            return None
+
     password = password or os.getenv("SF_PASSWORD")
     security_token = security_token or os.getenv("SF_SECURITY_TOKEN")
 
@@ -377,10 +409,78 @@ def connect_to_salesforce(
         sf = None
         return None
 
+    LOG.error(
+        "No usable Salesforce credentials found (need SF_USERNAME+SF_CONSUMER_KEY+"
+        "SF_PRIVATE_KEY_PATH for JWT, or SF_USERNAME+SF_PASSWORD for legacy auth)"
+    )
+    return None
+
 
 def _get_sobject(sobject_name: str):
     """Get a SObject proxy from the global Salesforce client."""
     return getattr(sf, sobject_name, None) if sf else None
+
+
+def _is_session_expired_error(exc: Exception) -> bool:
+    """Detect Salesforce's "session expired" error, distinct from other failures.
+
+    JWT-issued access tokens carry a finite TTL (see the Connected App's
+    "Named User JWT-Based Access Token Settings"), unlike the long-lived
+    sessions the legacy password flow tended to produce. The cached `sf`
+    client has no way to know the token died until a call fails, so every
+    query/DML call site needs to detect this and force a reconnect.
+
+    simple_salesforce raises a dedicated SalesforceExpiredSession for this
+    (message is just "Expired session for {url}...", no fixed substring
+    worth matching on), so check the exception type rather than its text.
+    """
+    try:
+        from simple_salesforce.exceptions import SalesforceExpiredSession
+    except Exception:
+        return False
+    return isinstance(exc, SalesforceExpiredSession)
+
+
+def _sf_query(query: str) -> Dict[str, Any]:
+    """Run a SOQL query, reconnecting once and retrying if the session expired."""
+    global sf
+    connected, err = _ensure_connected()
+    if not connected:
+        raise RuntimeError(err[1] if err else "salesforce_not_connected")
+    try:
+        return sf.query(query)  # type: ignore[union-attr]
+    except Exception as exc:
+        if not _is_session_expired_error(exc):
+            raise
+        LOG.warning("Salesforce session expired; reconnecting")
+        sf = None
+        if connect_to_salesforce() is None:
+            raise
+        return sf.query(query)  # type: ignore[union-attr]
+
+
+def _sf_sobject_op(sobject_name: str, op: str, *args: Any) -> Any:
+    """Run a create/update on an sobject, reconnecting once on session expiry."""
+    global sf
+    connected, err = _ensure_connected()
+    if not connected:
+        raise RuntimeError(err[1] if err else "salesforce_not_connected")
+    sobject = _get_sobject(sobject_name)
+    if sobject is None:
+        raise RuntimeError(f"sobject_{sobject_name}_not_available")
+    try:
+        return getattr(sobject, op)(*args)
+    except Exception as exc:
+        if not _is_session_expired_error(exc):
+            raise
+        LOG.warning("Salesforce session expired; reconnecting")
+        sf = None
+        if connect_to_salesforce() is None:
+            raise
+        sobject = _get_sobject(sobject_name)
+        if sobject is None:
+            raise RuntimeError(f"sobject_{sobject_name}_not_available")
+        return getattr(sobject, op)(*args)
 
 
 def sf_check_pending_card_exists(card_serial: str) -> bool:
@@ -398,7 +498,7 @@ def sf_check_pending_card_exists(card_serial: str) -> bool:
     esc = _escape_soql(card_serial)
     query = f"SELECT Id FROM {PENDING_CARD_SOBJECT} WHERE {PENDING_CARD_SERIAL_FIELD} = '{esc}' LIMIT 1"
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Failed to check pending card: %s", exc)
         return False
@@ -424,15 +524,10 @@ def sf_create_pending_card_registration(card_serial: str) -> bool:
         LOG.debug("Card serial %s already in pending registrations", card_serial)
         return False
 
-    sobject = _get_sobject(PENDING_CARD_SOBJECT)
-    if sobject is None:
-        LOG.warning("Pending card registration object not available")
-        return False
-
     payload = {PENDING_CARD_SERIAL_FIELD: card_serial}
 
     try:
-        result = sobject.create(payload)
+        result = _sf_sobject_op(PENDING_CARD_SOBJECT, "create", payload)
         LOG.info("Created pending card registration for serial: %s", card_serial)
         return True
     except Exception as exc:
@@ -458,7 +553,7 @@ def sf_get_access_card_by_serial_number(
     esc = _escape_soql(card_serial)
     query = f"SELECT Id, {ACCESS_CARD_CONTACT_FIELD}, {ACCESS_CARD_SERIAL_FIELD} FROM {ACCESS_CARD_SOBJECT} WHERE {ACCESS_CARD_SERIAL_FIELD} = '{esc}' LIMIT 1"
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Salesforce query failed: %s", exc)
         return 500, f"salesforce_error: {exc}"
@@ -491,7 +586,7 @@ def sf_get_contact_name(contact_id: str) -> Tuple[int, str]:
     query = f"SELECT FirstName, LastName FROM Contact WHERE Id = '{esc}' LIMIT 1"
 
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Failed to query contact: %s", exc)
         return 500, ""
@@ -524,7 +619,7 @@ def sf_get_open_signins_for_contact(
     query = f"SELECT Id FROM {SIGNIN_SOBJECT} WHERE {SIGNIN_CONTACT_FIELD} = '{esc}' AND {SIGNIN_SIGNOUT_FIELD} = NULL"
 
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Salesforce query failed: %s", exc)
         return 500, f"salesforce_error: {exc}"
@@ -554,15 +649,11 @@ def sf_sign_out_signins_by_id(
 
     time_val = _format_time(time_to_signout)
 
-    sobject = _get_sobject(SIGNIN_SOBJECT)
-    if sobject is None:
-        return 500, "sobject_sign_ins_not_available"
-
     try:
         for record_id in ids_list:
             # When signing out, ensure the facilitator flag is cleared (falsey)
             payload = {SIGNIN_SIGNOUT_FIELD: time_val, SIGNIN_FACILITATOR_FIELD: False}
-            sobject.update(record_id, payload)
+            _sf_sobject_op(SIGNIN_SOBJECT, "update", record_id, payload)
     except Exception as exc:
         LOG.exception("Failed to update sign-out: %s", exc)
         return 500, f"salesforce_error: {exc}"
@@ -586,7 +677,7 @@ def sf_contact_is_facilitator(contact_id: str) -> bool:
         f"LIMIT 1"
     )
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Failed to check facilitator status: %s", exc)
         return False
@@ -603,7 +694,7 @@ def sf_get_all_open_signins() -> Tuple[int, Union[List[Any], str]]:
     query = f"SELECT Id FROM {SIGNIN_SOBJECT} WHERE {SIGNIN_SIGNOUT_FIELD} = NULL"
 
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Salesforce query failed: %s", exc)
         return 500, f"salesforce_error: {exc}"
@@ -666,7 +757,7 @@ def sf_get_current_workshop(now: Optional[datetime.datetime] = None) -> str:
     )
 
     try:
-        res = sf.query(query)  # type: ignore[attr-defined]
+        res = _sf_query(query)
     except Exception as exc:
         LOG.exception("Failed to query workshops: %s", exc)
         return "No Event"
@@ -757,10 +848,6 @@ def sf_create_signin_for_contact(
         )
         contact_name = ""
 
-    sobject = _get_sobject(SIGNIN_SOBJECT)
-    if sobject is None:
-        return 500, "sobject_sign_ins_not_available"
-
     payload = {
         SIGNIN_CONTACT_FIELD: contact_id,
         SIGNIN_SIGNIN_FIELD: time_val,
@@ -774,7 +861,7 @@ def sf_create_signin_for_contact(
         payload["RecordTypeId"] = SIGNIN_RECORDTYPE_ID
 
     try:
-        result = sobject.create(payload)
+        result = _sf_sobject_op(SIGNIN_SOBJECT, "create", payload)
     except Exception as exc:
         LOG.exception("Failed to create signin: %s", exc)
         return 500, f"salesforce_error: {exc}"
@@ -1043,6 +1130,7 @@ if __name__ == "__main__":
         _calendar_sync = WorkshopCalendarSync(
             ics_url=WORKSHOP_ICS_URL,
             get_sf=_get_connected_sf,
+            reconnect_sf=_force_reconnect_salesforce,
             sobject_name=WORKSHOP_SOBJECT,
             name_field=WORKSHOP_NAME_FIELD,
             start_field=WORKSHOP_START_FIELD,
